@@ -26,4 +26,7 @@ opencv-python
 # 模型本身不进仓库，用 scripts/download_vosk_model.sh 下载
 vosk
 
+# 板载 I2C 传感器（AHT30 温湿度 + TOF050C/VL6180X 测距）
+smbus2
+
 # 说明：不需要 onnxruntime，OpenCV 已经内置 ONNX 推理能力。

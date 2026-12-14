@@ -225,7 +225,7 @@
       <div class="card-title">设备状态</div>
       <div id="device-list">
         <div class="device-row">
-          <span>UDP 传感器</span>
+          <span id="sensor-source-label">传感器</span>
           <span class="badge offline" id="mcu-badge">离线</span>
         </div>
         <div class="device-row">
@@ -292,26 +292,47 @@ const chart = new Chart(ctx, {
 });
 
 socket.on("sensor_update", (d) => {
-  if (d.distance === undefined || d.humidity === undefined || d.temperature === undefined) {
-    return;
+  if (!d) return;
+  // I2C 传感器偶发读失败时字段可能是 null，这里逐项判空，避免 toFixed 抛异常
+  const isNum = (v) => typeof v === "number" && isFinite(v);
+  const distanceUsable = d.distance_ok !== false && isNum(d.distance);
+
+  if (distanceUsable) document.getElementById("distance-val").textContent = d.distance.toFixed(1);
+  if (isNum(d.humidity)) document.getElementById("humidity-val").textContent = d.humidity.toFixed(1);
+  if (isNum(d.temperature)) document.getElementById("temperature-val").textContent = d.temperature.toFixed(1);
+  if (d.timestamp) {
+    document.getElementById("sensor-time").textContent = "更新: " + new Date(d.timestamp).toLocaleTimeString();
   }
-  document.getElementById("distance-val").textContent = d.distance.toFixed(1);
-  document.getElementById("humidity-val").textContent = d.humidity.toFixed(1);
-  document.getElementById("temperature-val").textContent = d.temperature.toFixed(1);
-  document.getElementById("sensor-time").textContent = "更新: " + new Date(d.timestamp).toLocaleTimeString();
 
-  // 只追加当前点，不重新拉取全量历史，这样性能更稳，也更接近实时仪表盘的使用方式。
-  const t = new Date(d.timestamp).toLocaleTimeString("zh", {hour:"2-digit",minute:"2-digit",second:"2-digit"});
-  labels.push(t); distanceData.push(d.distance); humidityData.push(d.humidity); temperatureData.push(d.temperature);
-  if (labels.length > MAX_POINTS) { labels.shift(); distanceData.shift(); humidityData.shift(); temperatureData.shift(); }
-  chart.update("none");
+  // 只在三项都有效时补一个图表点，避免曲线被 null 打断
+  if (distanceUsable && isNum(d.humidity) && isNum(d.temperature) && d.timestamp) {
+    // 只追加当前点，不重新拉取全量历史，这样性能更稳，也更接近实时仪表盘的使用方式。
+    const t = new Date(d.timestamp).toLocaleTimeString("zh", {hour:"2-digit",minute:"2-digit",second:"2-digit"});
+    labels.push(t); distanceData.push(d.distance); humidityData.push(d.humidity); temperatureData.push(d.temperature);
+    if (labels.length > MAX_POINTS) { labels.shift(); distanceData.shift(); humidityData.shift(); temperatureData.shift(); }
+    chart.update("none");
+  }
 
-  // 收到传感器数据，就认为 MCU 已在线。
+  // 收到传感器数据，就认为数据源在线。
   const b = document.getElementById("mcu-badge");
   b.textContent = "在线"; b.className = "badge ok";
 
   // 一个非常基础的告警规则示例：温度超过阈值就往日志里打一条。
-  if (d.temperature > 35) addAlert(`温度过高: ${d.temperature}°C`, "warn");
+  if (isNum(d.temperature) && d.temperature > 35) addAlert(`温度过高: ${d.temperature}°C`, "warn");
+});
+
+// 传感器数据源：板载 I2C（AHT30 + TOF050C）或单片机 UDP
+socket.on("sensor_source_update", (d) => {
+  const label = document.getElementById("sensor-source-label");
+  if (!label || !d) return;
+  if (d.active === "i2c") {
+    label.textContent = "AHT30 + TOF (I2C)";
+  } else if (d.active === "udp") {
+    label.textContent = "UDP 传感器";
+  } else {
+    label.textContent = "传感器";
+  }
+  if (d.reason) label.title = d.reason;
 });
 
 // ── 语音识别 ───────────────────────────────────────────────

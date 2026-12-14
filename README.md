@@ -35,6 +35,7 @@ smart_camera/
 │  ├─ camera_stream.py
 │  ├─ data_store.py
 │  ├─ frame_processor.py
+│  ├─ i2c_sensors.py        # 板载 AHT30 + TOF050C(VL6180X) 驱动
 │  ├─ sensor_server.py
 │  ├─ speech_recognizer.py  # 离线语音识别（vosk + arecord）
 │  ├─ voice_commands.py     # 语音指令匹配（打开/关闭摄像头）
@@ -42,7 +43,8 @@ smart_camera/
 ├─ scripts/
 │  └─ download_vosk_model.sh  # 下载 vosk 中文模型（模型不进仓库）
 ├─ deploy/
-│  └─ smart-camera.service    # systemd 开机自启服务
+│  ├─ smart-camera.service    # systemd 开机自启服务
+│  └─ enable-i2c-sensors.sh   # 打开 i2c_arm + i2c-gpio（板载传感器用）
 ├─ templates/
 │  └─ index.html
 ├─ YOLOModel/
@@ -287,6 +289,80 @@ curl -s http://127.0.0.1:5000/api/system/status | python -m json.tool
 
 会返回 Python 版本、CPU 架构、YOLO 后端、传感器绑定状态和摄像头状态。
 
+## 板载 I2C 传感器（AHT30 + TOF050C）
+
+树莓派可以直接读板载传感器，不再依赖单片机通过 UDP 转发。两种数据源二选一，
+默认 `auto`：板载传感器都在线就用 I2C，否则退回 UDP。
+
+| 传感器 | 接口 | 引脚 | 地址 | 说明 |
+| --- | --- | --- | --- | --- |
+| **AHT30** | 硬件 I2C-1 | GPIO2 (SDA) / GPIO3 (SCL) | `0x38` | 温湿度，带 CRC8 校验 |
+| **TOF050C** | 软件 I2C-3 | GPIO23 (SDA) / GPIO24 (SCL) | `0x29` | 激光测距，**芯片是 VL6180X**（`MODEL_ID=0xB4`） |
+
+> ⚠️ TOF050C 用的**不是** VL53L0X，寄存器协议完全不同：触发测距写 `0x0018=0x01`，
+> 距离读 `0x0062`（1mm 步长），状态在 `0x004D` 的 bit[6:3]。VL6180X 是**短距**芯片
+> （有效量程约 5~200mm），远距离型号要换 TOF200C/TOF400C（VL53L1X）。
+
+### 启用
+
+```bash
+./deploy/enable-i2c-sensors.sh   # 打开 i2c_arm + 追加 i2c-gpio(bus=3, GPIO23/24)
+sudo reboot
+```
+
+重启后验证：
+
+```bash
+i2cdetect -y 1     # 0x38 → AHT30
+i2cdetect -y 3     # 0x29 → TOF050C
+curl -s http://127.0.0.1:5000/api/sensor/source | python3 -m json.tool
+```
+
+### 数据格式
+
+`/api/sensor/latest` 和 `sensor_update` 事件在原有三个字段基础上多了三个：
+
+```json
+{
+  "timestamp": "2026-12-14T18:10:56.508380",
+  "source": "i2c",
+  "distance": 63.0,
+  "distance_ok": true,
+  "humidity": 47.1,
+  "temperature": 19.51,
+  "climate_ok": true
+}
+```
+
+- `distance_ok`：最近 1.5 秒内是否有有效测距（无目标/超量程时为 `false`，此时保留上次滤波值）
+- `climate_ok`：本轮温湿度是否读取成功（失败时沿用上一次的值，避免前端拿到 `null`）
+
+### 数据处理
+
+- AHT30 每帧做 CRC8 校验，失败丢弃
+- VL6180X 量程状态非 0 或距离为 0（无目标/超量程）视为无效样本
+- 距离做 **5 点中值 + 3mm 死区** 滤波，仪表盘数字不会乱跳
+- I2C 从机 NAK（`OSError: [Errno 5]`）在 AHT30 测量期和软件 I2C 时序抖动时都会出现，
+  按瞬时错误重试（默认 3 次）；连续 10 轮失败才停掉读取线程
+
+### 数据源切换
+
+```bash
+# 环境变量（重启生效）
+SMART_CAMERA_SENSOR_SOURCE=auto|i2c|udp
+
+# 运行时切换
+curl -X POST http://127.0.0.1:5000/api/sensor/source \
+     -H 'Content-Type: application/json' -d '{"source": "udp"}'
+```
+
+### 实测数据（树莓派 4B）
+
+```
+温度 19.49~19.53 °C   湿度 47.06~47.12 %RH   距离 63.0 mm（滤波后）
+I2C 采样 1Hz，连续运行 0 次失败；sensor_log 正常落库
+```
+
 ## 关键帧清理
 
 关键帧默认保存在 `AviToFrame/frames_local/`，并且只保留最新的一定数量。
@@ -328,6 +404,12 @@ curl -s http://127.0.0.1:5000/api/system/status | python -m json.tool
 | `SMART_CAMERA_YOLO_INTERVAL` | `1` | 每 N 帧推理一次，低算力设备可设 `2~3` |
 | `SENSOR_PORT` | `333` | 传感器 UDP 监听端口 |
 | `SENSOR_PORT_FALLBACK` | `1333` | Linux 上 `SENSOR_PORT` 需要特权时自动回退到的端口 |
+| `SMART_CAMERA_SENSOR_SOURCE` | `auto` | 传感器数据源：`auto`（板载 I2C 优先）/ `i2c` / `udp` |
+| `SMART_CAMERA_I2C_INTERVAL` | `1.0` | I2C 采样周期（秒） |
+| `SMART_CAMERA_I2C_AHT_BUS` | `1` | AHT30 所在 I2C 总线号 |
+| `SMART_CAMERA_I2C_TOF_BUS` | `3` | TOF050C 所在 I2C 总线号（i2c-gpio） |
+| `SMART_CAMERA_I2C_FILTER_WINDOW` | `5` | 距离中值滤波窗口 |
+| `SMART_CAMERA_I2C_DEADBAND_MM` | `3` | 距离死区（变化小于此值不更新） |
 | `FRAME_STORAGE_LIMIT` | `50` | 关键帧本地保留数量 |
 | `SMART_CAMERA_DIFF_THRESHOLD` | `4.0` | 关键帧判定阈值，越大越省盘 |
 | `SMART_CAMERA_SPEECH` | `auto` | 语音识别开关：`auto`（模型+设备都在就开）/ `1` / `0` |
@@ -519,8 +601,10 @@ journalctl -u smart-camera.service -b -f     # 实时看日志（-b 只看本次
 
 ### 传感器
 
-- `GET /api/sensor/latest`
+- `GET /api/sensor/latest`：最新一条（I2C 源会带 `source` / `distance_ok` / `climate_ok`）
 - `GET /api/sensor/history?n=50`
+- `GET /api/sensor/source`：当前数据源、硬件探测结果、各源状态
+- `POST /api/sensor/source`：运行时切换 `{"source": "i2c"|"udp"|"auto"}`
 
 ### 摄像头控制
 
@@ -557,7 +641,9 @@ journalctl -u smart-camera.service -b -f     # 实时看日志（-b 只看本次
 
 ## WebSocket 事件
 
-- `sensor_update`：推送传感器数据
+- `sensor_update`：推送传感器数据（I2C 或 UDP，字段见「板载 I2C 传感器」一节）
+- `sensor_source_update`：推送当前数据源（`{"active":"i2c"|"udp","reason","probe",...}`）
+- `sensor_status`：推送 I2C 传感器状态（running / error 等）
 - `camera_source_update`：推送视频源状态
 - `yolo_status_update`：推送 YOLO 状态
 - `frame_storage_update`：推送关键帧存储状态
@@ -571,10 +657,15 @@ journalctl -u smart-camera.service -b -f     # 实时看日志（-b 只看本次
 
 ## 传感器输入格式
 
-- 默认地址：`0.0.0.0:333`
-- 端口可用环境变量 `SENSOR_PORT` 覆盖（Linux 上小于 1024 的端口需要特权，建议用 `1333`）
+传感器数据有两个来源，由 `SMART_CAMERA_SENSOR_SOURCE` 决定（默认 `auto`，板载优先）：
 
-传感器通过 UDP 发送 JSON，后端只接收这三个字段：
+1. **板载 I2C**（推荐）：AHT30 温湿度 + TOF050C 测距，见「板载 I2C 传感器」一节
+2. **单片机 UDP**（旧方案）：单片机发 JSON 到本机 UDP 端口
+
+UDP 方案默认地址 `0.0.0.0:333`，端口可用 `SENSOR_PORT` 覆盖
+（Linux 上小于 1024 需要特权，绑不上会自动回退 `1333`）。
+
+单片机通过 UDP 发送 JSON，后端只接收这三个字段：
 
 ```json
 {"distance": 12.4, "humidity": 60.1, "temperature": 25.3}

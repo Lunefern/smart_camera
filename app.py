@@ -67,6 +67,7 @@ from modules.data_store import DataStore
 from modules.yolo_processor import YoloProcessor
 from modules.speech_recognizer import SpeechRecognizer
 from modules.voice_commands import VoiceCommandRouter, describe_commands
+from modules.i2c_sensors import I2cSensorReader, probe_i2c_sensors
 
 # 项目根目录，后续所有相对路径都统一从这里派生，避免不同工作目录导致路径错乱。
 BASE_DIR = Path(__file__).resolve().parent
@@ -111,6 +112,19 @@ SPEECH_DEVICE = os.getenv("SMART_CAMERA_SPEECH_DEVICE") or None
 # 麦克风灵敏度低时，环境噪声会被强行解码成随机汉字，加门限可以避免刷屏。
 # 觉得漏掉小声说话就调低（如 -60），觉得噪声误识别太多就调高（如 -40）。
 SPEECH_MIN_DBFS = float(os.getenv("SMART_CAMERA_SPEECH_MIN_DBFS", "-50"))
+
+# ── 传感器数据源 ─────────────────────────────────────────────
+# auto: 本地 I2C 传感器（AHT30 + TOF050C）都在线就用 I2C，否则退回 UDP
+# i2c : 强制用板载 I2C 传感器
+# udp : 强制用单片机通过 UDP 转发（旧方案）
+SENSOR_SOURCE_SETTING = os.getenv("SMART_CAMERA_SENSOR_SOURCE", "auto").strip().lower()
+# I2C 采样周期（秒）。AHT30 每次测量约 80ms，1 秒一次足够。
+I2C_SENSOR_INTERVAL = float(os.getenv("SMART_CAMERA_I2C_INTERVAL", "1.0"))
+I2C_AHT_BUS = int(os.getenv("SMART_CAMERA_I2C_AHT_BUS", "1"))
+I2C_TOF_BUS = int(os.getenv("SMART_CAMERA_I2C_TOF_BUS", "3"))
+# 距离滤波：5 点中值 + 3mm 死区
+I2C_DIST_FILTER_WINDOW = int(os.getenv("SMART_CAMERA_I2C_FILTER_WINDOW", "5"))
+I2C_DIST_DEADBAND_MM = float(os.getenv("SMART_CAMERA_I2C_DEADBAND_MM", "3"))
 
 # 视频源优先级：
 # 1) 环境变量 SMART_CAMERA_SOURCE
@@ -167,6 +181,16 @@ socketio = SocketIO(app, async_mode="threading", cors_allowed_origins="*")
 store    = DataStore()
 # 端口不写死：由 SENSOR_PORT 环境变量控制（Linux 上 <1024 的端口需要特权）。
 sensor   = SensorServer(socketio, store, host="0.0.0.0")
+# 板载 I2C 传感器（AHT30 + TOF050C/VL6180X）。与 UDP 版本二选一，见 resolve_sensor_source()。
+i2c_sensors = I2cSensorReader(
+    socketio,
+    store,
+    interval=I2C_SENSOR_INTERVAL,
+    aht_bus=I2C_AHT_BUS,
+    tof_bus=I2C_TOF_BUS,
+    filter_window=I2C_DIST_FILTER_WINDOW,
+    deadband_mm=I2C_DIST_DEADBAND_MM,
+)
 camera   = CameraStream(socketio, stream_url=DEFAULT_STREAM_SOURCE)
 frame_queue = queue.Queue(maxsize=2)
 camera.register_consumer_queue(frame_queue)
@@ -246,6 +270,67 @@ speech = SpeechRecognizer(
     text_callback=voice_router.handle,
 )
 
+
+# ── 传感器数据源选择（I2C 优先 / UDP 回退）────────────────────
+def probe_sensor_hardware() -> dict:
+    """探测板载 I2C 传感器是否在线（启动时和接口里都会用）。"""
+    return probe_i2c_sensors(aht_bus=I2C_AHT_BUS, tof_bus=I2C_TOF_BUS)
+
+
+def resolve_sensor_source() -> tuple[str, str]:
+    """决定用哪个数据源。
+
+    返回 (source, reason)：
+    - 显式配置了 i2c / udp 就照做
+    - auto：板载传感器都在线用 i2c，否则退回 udp（保证老方案还能用）
+    """
+    setting = SENSOR_SOURCE_SETTING
+    if setting in ("i2c", "udp"):
+        return setting, f"由 SMART_CAMERA_SENSOR_SOURCE={setting} 指定"
+    probe = probe_sensor_hardware()
+    if probe["available"]:
+        return "i2c", probe["detail"]
+    return "udp", f"板载传感器不可用，回退 UDP（{probe['detail'] or '探测失败'}）"
+
+
+def sensor_source_status() -> dict:
+    """当前数据源状态，/api/sensor/source 和 /api/system/status 共用。"""
+    return {
+        "setting": SENSOR_SOURCE_SETTING,
+        "active": _active_sensor_source[0],
+        "reason": _active_sensor_source[1],
+        "probe": probe_sensor_hardware(),
+        "udp": sensor.get_status(),
+        "i2c": i2c_sensors.get_status(),
+    }
+
+
+# 当前生效的数据源与原因（(source, reason)），启动时由 start_sensor_source() 填充
+_active_sensor_source: list = ["unknown", "尚未启动"]
+
+
+def start_sensor_source(source: str | None = None) -> dict:
+    """按数据源启动对应的采集逻辑，并广播一次状态。"""
+    chosen = source or resolve_sensor_source()[0]
+    if chosen == "i2c":
+        chosen, reason = "i2c", f"使用板载 I2C 传感器（{probe_sensor_hardware()['detail']}）"
+        sensor.stop()          # 确保 UDP 不重复推送
+        i2c_sensors.start()
+    else:
+        chosen, reason = "udp", "使用单片机 UDP 数据"
+        i2c_sensors.stop()
+        sensor.start()
+    _active_sensor_source[0] = chosen
+    _active_sensor_source[1] = reason
+    payload = sensor_source_status()
+    print(f"[Sensor] 数据源: {chosen}（{reason}）")
+    try:
+        socketio.emit("sensor_source_update", payload)
+    except Exception as exc:
+        print(f"[App] 推送传感器数据源失败: {exc}")
+    return payload
+
+
 # ── HTTP 路由 ─────────────────────────────────────────────────
 @app.route("/")
 def index():
@@ -268,6 +353,28 @@ def api_sensor_history():
     """
     n = request.args.get("n", 50, type=int)
     return jsonify(store.get_sensor_history(n))
+
+@app.route("/api/sensor/source", methods=["GET"])
+def api_sensor_source():
+    """查看当前传感器数据源、硬件探测结果和各模块状态。"""
+    return jsonify(sensor_source_status())
+
+@app.route("/api/sensor/source", methods=["POST"])
+def api_sensor_source_update():
+    """运行时切换传感器数据源。
+
+    请求体: {"source": "i2c"} 或 {"source": "udp"} 或 {"source": "auto"}
+    """
+    data = request.get_json(silent=True) or request.form or {}
+    source = (data.get("source") or "").strip().lower()
+    if source not in ("i2c", "udp", "auto"):
+        return jsonify({"error": "source 只能是 i2c / udp / auto"}), 400
+    if source == "auto":
+        chosen = resolve_sensor_source()[0]
+    else:
+        chosen = source
+    payload = start_sensor_source(chosen)
+    return jsonify({"status": "ok", **payload})
 
 @app.route("/api/detections")
 def api_detections():
@@ -431,6 +538,7 @@ def api_system_status():
         "system": platform.system(),
         "yolo": yolo.get_status(),
         "sensor": sensor.get_status(),
+        "sensor_source": sensor_source_status(),
         "camera": camera.get_source_status(),
         "speech": speech.get_status(),
         "voice": {
@@ -475,6 +583,10 @@ def on_connect(auth=None):
     if latest_sensor:
         # 客户端刚连上时就推送一份“最后已知状态”，避免页面需要等待下一次采样。
         emit("sensor_update", latest_sensor)
+    try:
+        emit("sensor_source_update", sensor_source_status())
+    except Exception as exc:
+        print(f"[WS] 推送传感器数据源失败: {exc}")
     latest_frame = frame_processor.get_latest_payload()
     if latest_frame:
         # 如果关键帧处理器已经产出了结果，优先让页面直接显示这个结果。
@@ -541,6 +653,7 @@ def _install_signal_handlers() -> None:
             ("关键帧处理", frame_processor.stop),
             ("YOLO", yolo.stop),
             ("语音识别", speech.stop),
+            ("I2C 传感器", i2c_sensors.stop),
             ("摄像头", camera.stop),
             ("传感器", sensor.stop),
         ):
@@ -583,6 +696,7 @@ if __name__ == "__main__":
     print(f"[App] YOLO 后端: {YOLO_BACKEND} (imgsz={YOLO_IMGSZ}, interval={YOLO_INTERVAL})")
     print(f"[App] 视频源: {DEFAULT_STREAM_SOURCE}")
     print(f"[App] 传感器端口: {sensor.port}（Linux 上 <1024 会自动回退到 1333）")
+    print(f"[App] 传感器数据源: {SENSOR_SOURCE_SETTING}（auto 时优先板载 I2C）")
     print(f"[App] 语音识别: {SPEECH_ENABLED}（模型: {SPEECH_MODEL_DIR.name}）")
     print("=" * 60)
     # 先确认端口可用，再启动会独占摄像头的采集线程。
@@ -590,7 +704,8 @@ if __name__ == "__main__":
     _abort_if_port_busy(web_port)
     # systemd stop/restart 会发 SIGTERM，这里先注册处理函数再启动线程
     _install_signal_handlers()
-    sensor.start()          # 监听单片机传来的温湿度数据
+    # 传感器按探测结果二选一：板载 I2C（AHT30+TOF）或单片机 UDP
+    start_sensor_source()
     camera.start()          # 从本地摄像头 / RTSP 开始采集帧
     yolo.start()            # YOLO 识别结果直接推给前端
     frame_processor.start()  # 持续抽取关键帧并向前端推送

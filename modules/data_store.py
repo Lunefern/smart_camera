@@ -38,11 +38,23 @@ class DataStore:
 
     # ── 传感器数据 ────────────────────────────────────────────
     def save_sensor(self, payload: dict):
+        """保存一条传感器数据。
+
+        内存里保留**完整 payload**（I2C 版本会多带 source / distance_ok / climate_ok，
+        供接口和前端判断数据新鲜度），写库时只取 sensor_log 表里存在的列，
+        避免因为多出来的字段导致 INSERT 失败。
+        """
         with self._lock:
             self._latest_sensor = payload
             self._sensor_cache.append(payload)
+        record = {
+            "distance": payload.get("distance"),
+            "humidity": payload.get("humidity"),
+            "temperature": payload.get("temperature"),
+            "timestamp": payload.get("timestamp"),
+        }
         # 异步落库，避免把传感器接收线程卡住。
-        self._db_insert("sensor_log", payload)
+        self._db_insert("sensor_log", record)
 
     def get_latest_sensor(self) -> dict:
         return dict(self._latest_sensor)

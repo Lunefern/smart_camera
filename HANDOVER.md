@@ -29,7 +29,7 @@
 | 实时画面 + YOLO 检测 | ✅ | 9 类目标（lamp/glasses/bottle/cup/book/pen_pencil/cellphone/bread/laptop），树莓派上约 1.4~1.6 帧/秒 |
 | 视频源切换 | ✅ | 本机摄像头 0~3 / RTSP / 本地文件，页面可切 |
 | 关键帧抽取 + 落盘 | ✅ | 相邻帧灰度差超阈值即保存，自动只留最新 N 张（默认 50） |
-| 传感器数据接入 | ✅ | UDP JSON → 内存 + SQLite + 网页仪表盘与趋势图 |
+| 传感器数据接入 | ✅ | **板载 I2C（AHT30 + TOF050C）**优先，可回退单片机 UDP；数据进内存 + SQLite + 网页仪表盘与趋势图 |
 | 离线语音识别 | ✅ | vosk small 中文模型，16kHz 单声道，实时率约 1.0x |
 | 语音指令 | ✅ | **打开摄像头 / 关闭摄像头**（详见第 7 节） |
 | 开机自启 | ✅ | systemd 服务，重启后约 9 秒拉起（详见第 4 节） |
@@ -53,9 +53,14 @@
 | 主机 | Raspberry Pi 4 Model B **Rev 1.5，2GB** | 已装散热片（散热前满载 81°C 触发软限温，装后约 52°C） |
 | 摄像头 | `icSpring icspring camera`（USB `32e6:9211`） | 暴露 `/dev/video0`（采集）+ `video1`（metadata）+ 声卡 card 3 |
 | 麦克风 | `Timesintelli USB Audio Device`（USB `cafe:4110`） | 声卡 **card 4**，`plughw:4,0`，语音识别用这个 |
-| 单片机 | 通过 WiFi/UDP 发 JSON | 目标端口 **333**（见 4.3） |
+| 温湿度 | **AHT30**（I2C） | 硬件 I2C-1：GPIO2(SDA)/GPIO3(SCL)，地址 `0x38`，带 CRC8 |
+| 测距 | **TOF050C**（I2C） | 软件 I2C-3：GPIO23(SDA)/GPIO24(SCL)，地址 `0x29`，**芯片为 VL6180X** |
+| 单片机 | 通过 WiFi/UDP 发 JSON | 旧数据源，目标端口 **333**（见 4.3）；现在默认改用板载 I2C |
 
 > 摄像头**自带麦克风**（card 3），但实测恒定 -70 dBFS，基本是死的，不要用它做识别。
+>
+> ⚠️ GPIO23/24 **不是**硬件 I2C 引脚，TOF 走的是 `dtoverlay=i2c-gpio` 模拟出来的 bus 3。
+> TOF050C 的芯片是 **VL6180X（MODEL_ID=0xB4）**，不是 VL53L0X，寄存器协议完全不同。
 
 ### 2.2 软件版本
 
@@ -181,7 +186,51 @@ sudo setcap 'cap_net_bind_service=+ep' $(readlink -f $(which python3))
 如果哪天换了解释器/系统升级导致失效，程序会自动回退到 **1333** 并在日志里提示，
 此时要么重新 setcap，要么把单片机目标端口改成 1333。
 
-### 4.4 网络限制（重要）
+### 4.4 板载 I2C 传感器（AHT30 + TOF050C）
+
+**接线**（用户已焊接/插接完成，供电与共地正常）：
+
+| 传感器 | 总线 | 引脚 | 地址 | 说明 |
+| --- | --- | --- | --- | --- |
+| AHT30 | 硬件 I2C-1 | GPIO2=SDA、GPIO3=SCL | `0x38` | 温湿度，带 CRC8 |
+| TOF050C | 软件 I2C-3 | GPIO23=SDA、GPIO24=SCL | `0x29` | 测距，芯片为 **VL6180X** |
+
+**需要的系统配置**（`deploy/enable-i2c-sensors.sh` 可一键完成）：
+
+```ini
+# /boot/firmware/config.txt
+dtparam=i2c_arm=on                                   # 原来是被注释掉的
+dtoverlay=i2c-gpio,bus=3,i2c_gpio_sda=23,i2c_gpio_scl=24,i2c_gpio_delay_us=2
+```
+
+改完必须重启。验证：
+
+```bash
+ls /dev/i2c-1 /dev/i2c-3
+i2cdetect -y 1     # 0x38 → AHT30
+i2cdetect -y 3     # 0x29 → TOF050C
+```
+
+> `i2cdetect` 在 `/usr/sbin`，普通 shell 的 PATH 里可能没有，用 `sudo i2cdetect` 或全路径。
+
+**数据源选择**：`SMART_CAMERA_SENSOR_SOURCE=auto|i2c|udp`（默认 auto）。
+auto 会先探测两颗芯片（AHT30 读一帧校验 CRC、TOF 读 MODEL_ID 是否 0xB4），
+都正常才用 I2C，否则退回 UDP。运行时也能切换：
+
+```bash
+curl -X POST http://127.0.0.1:5000/api/sensor/source \
+     -H 'Content-Type: application/json' -d '{"source": "i2c"}'
+```
+
+**实测（2026-12-14）**：I2C 采样 1Hz 连续运行无失败，
+温度 19.49~19.53 °C、湿度 47.06~47.12 %RH、距离 63.0 mm（5 点中值 + 3mm 死区滤波后），
+`sensor_log` 正常落库，前端仪表盘与趋势图正常刷新。
+
+**量程提醒**：VL6180X 是短距 ToF（有效量程约 5~200mm）。实测把纸板放到 20cm 时
+已经开始返回无效值（0），所以这个模块适合「近距离检测」，不适合测 1~2 米。
+需要更远量程要换 TOF200C/TOF400C（VL53L1X，驱动协议是另一套）。
+
+### 4.5 网络限制（重要）
 
 **树莓派无法直连 GitHub**：`git fetch` 报 `GnuTLS recv error (-110)`，`codeload` 也超时；
 但 PyPI、`github.com` 的 HTTP HEAD 偶尔能通（极慢）。所以：
@@ -364,6 +413,24 @@ curl -X POST http://127.0.0.1:5000/api/voice/command \
 - **根因**：依赖在 `.venv` 里，新 SSH 会话没激活 venv，`python` 指向系统解释器
 - **做法**：`run.sh` 固定用 `.venv`；依赖守卫会打印「是否在虚拟环境中」并检测项目内 `.venv`
 
+### 8.11 TOF050C 读不出型号：它不是 VL53L0X，而是 VL6180X
+
+- **现象**：地址 `0x29` 扫描得到、也读得出数据，但按 VL53L0X 协议读型号寄存器 `0xC0` 得到 `0x00`
+  （期望 `0xEE`），连续读还会出现「字节整体左移一位」的流式现象
+- **根因**：TOF050C 这颗模块用的是 **VL6180X**，`MODEL_ID` 在 **`0x0000`**，返回 `0xB4`；
+  我用的是 VL53L0X 的寄存器表，自然读不到。查 [desk-gateway 的 ToF 文档](https://github.com/dong4j/desk-gateway/blob/e0f3df64d94dfcf118e97b51b67e46f850d5777d/docs/architecture/tof-safety.md)
+  确认「TOF050C / VL6180X，期望 0xB4」后才定位到
+- **做法**：驱动改按 VL6180X 协议写（触发 `0x0018=0x01`、读 `0x0062`、状态看 `0x004D` 的 bit[6:3]）；
+  启动时校验 `MODEL_ID==0xB4`，换个型号会明确报错而不是默默读垃圾数据
+
+### 8.12 I2C 采样偶发 `[Errno 5] Input/output error`
+
+- **现象**：驱动线程刚起来就打印「采样循环异常退出: [Errno 5]」，整个 I2C 读数停摆
+- **根因**：内核把从机 NAK 映射成 `EIO`。AHT30 在测量周期内、以及软件 I2C（`i2c-gpio`）时序抖动时
+  都会 NAK，属于**可重试的瞬时错误**，但原实现一次失败就把线程打死
+- **做法**：单次读操作重试 3 次（TOF 2 次）；采样循环按「连续失败计数」处理，
+  连续 10 轮才停；启动校验失败也不致命，只打警告继续采样
+
 ---
 
 ## 9. 已知限制与风险
@@ -379,6 +446,9 @@ curl -X POST http://127.0.0.1:5000/api/voice/command \
 | 无鉴权 | 局域网内任何人都能开页面、调接口 | 加 HTTP Basic / 内网白名单 |
 | 单实例 | 摄像头与 5000 端口独占；重复启动会直接退出 | 已有明确提示，无需改进 |
 | Pi 无法直连 GitHub | 只能靠 bundle 同步 | 给 Pi 配代理后可 `git pull` |
+| 测距量程短 | TOF050C 是 VL6180X，有效量程约 **5~200mm**；20cm 起开始返回无效值 | 换 TOF200C/TOF400C（VL53L1X，2m/4m，需另写驱动） |
+| 温湿度是板载局部值 | AHT30 测的是树莓派附近的温湿度，不是被摄场景 | 需要场景温湿度就外接线缆延长传感器 |
+| 历史表持续增长 | `sensor_log` 1Hz 写入，一天约 8.6 万行 | 加保留天数清理任务 |
 
 **凭据与敏感信息**：仓库里**不含**任何密码、token、私钥。SSH 账号为 `admin`，
 密码由项目负责人线下单独交接；Windows 端的 GitHub 凭据存在 Windows 凭据管理器（GCM）。
@@ -427,7 +497,7 @@ curl -X POST http://127.0.0.1:5000/api/voice/command \
 - [ ] **确认语音**：对着麦克风说「打开 摄像头」/「关闭 摄像头」
 - [ ] **拿到仓库**：<https://github.com/Lunefern/smart_camera>（`dev` 开发、`main` 稳定）
 - [ ] **知道语音模型怎么来**：`./scripts/download_vosk_model.sh`（66MB，不在仓库）
-- [ ] **知道 Pi 不能直连 GitHub**：更新代码走 bundle 同步（4.4 / CONTRIBUTING.md）
+- [ ] **知道 Pi 不能直连 GitHub**：更新代码走 bundle 同步（4.5 / CONTRIBUTING.md）
 - [ ] **知道现有备份位置**：`~/smart_camera_backup_20261103_213409/`
 - [ ] **知道数据在哪**：`smart_camera.db`（传感器/检测/语音记录）、`AviToFrame/frames_local/`（关键帧图片）
 - [ ] **知道怎么排出厂设置**：删 `smart_camera.db` 与 `frames_local/` 即可清空历史（模型与代码不受影响）
