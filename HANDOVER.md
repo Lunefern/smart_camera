@@ -26,7 +26,7 @@
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| 实时画面 + YOLO 检测 | ✅ | 9 类目标（lamp/glasses/bottle/cup/book/pen_pencil/cellphone/bread/laptop），树莓派上约 1.4~1.6 帧/秒 |
+| 实时画面 + YOLO 检测 | ✅ | 9 类目标（lamp/glasses/bottle/cup/book/pen_pencil/cellphone/bread/laptop）；当前部署用 `best_320.onnx`，约 **2 fps**（640 输入只有 ~0.6 fps） |
 | 视频源切换 | ✅ | 本机摄像头 0~3 / RTSP / 本地文件，页面可切 |
 | 关键帧抽取 + 落盘 | ✅ | 相邻帧灰度差超阈值即保存，自动只留最新 N 张（默认 50） |
 | 传感器数据接入 | ✅ | **板载 I2C（AHT30 + TOF050C）**优先，可回退单片机 UDP；数据进内存 + SQLite + 网页仪表盘与趋势图 |
@@ -500,13 +500,30 @@ curl -X POST http://127.0.0.1:5000/api/voice/command \
 - **做法**：把 `showFrame(d.frame_b64)` 提到最前面（先显示画面再渲染检测列表）；
   `frame_update` 也显示它带的 `frame_b64`。修的是前端显示顺序，不是摄像头或 YOLO
 
+### 8.15 检测框“闪一下就消失”，且 YOLO 只有 ~0.6 fps
+
+- **现象**：手机页面上检测框刚出现就被画面刷新掉；YOLO 状态正常但出框极慢
+- **根因**（两条叠加）：
+  1. 两个事件都在 `showFrame()`：`frame_update` 是**原始帧**（画面抖动时 10 fps），
+     `detection_result` 是**带框帧**（约 1 fps）。原始帧不断覆盖带框帧，框只能闪一下
+  2. 树莓派 4B 上 `cv2.dnn` 跑 640 输入的 `best.onnx` 前向实测 **~2.0 秒/帧**
+     （4 线程，CPU 已被 YOLO+vosk 打满），所以检测输出只有 ~0.6 fps
+- **做法**：
+  - 前端加显示优先级：收到 `detection_result` 后 3 秒内忽略原始帧（`DETECT_HOLD_MS=3000`），
+    原始帧最多 250ms 一帧（`RAW_FRAME_MIN_INTERVAL_MS=250`），YOLO 关闭时仍能看画面
+  - 新增 `SMART_CAMERA_YOLO_ONNX` 环境变量；从 `best.pt` 导出 **320 输入的模型**
+    （`best_320.onnx`），`deploy/smart-camera.service` 里切到它
+  - 实测前向 320 输入 **~0.4 秒**（640 的 1/5），检测速率 **~0.6 → 2.1 fps**
+  - 试过 `onnxruntime`（640 输入）反而慢（2.5s vs 2.1s），放弃；用 `cv2.dnn` 已够
+  - `_probe_dnn_input` 的候选尺寸扩展为 640/512/416/320/256，任意尺寸 ONNX 都能自动识别
+
 ---
 
 ## 9. 已知限制与风险
 
 | 限制 | 说明 / 影响 | 可能的改进方向 |
 | --- | --- | --- |
-| 检测帧率低 | 树莓派 4B 上 `dnn` @640 约 **1.4~1.6 帧/秒**，CPU 250~280% | `SMART_CAMERA_YOLO_INTERVAL=2` 降载；换更大算力设备 |
+| 检测帧率低 | 树莓派 4B 上 `dnn` @640 约 **0.6 帧/秒**；已切到 `best_320.onnx`，约 **2 帧/秒**（CPU ~276%） | 更高算力设备；或继续降输入尺寸（需重新导出并验证精度） |
 | 语音与视觉抢 CPU | vosk 解码实时率约 1.0x，和 YOLO 同时跑 CPU 接近打满 | 不需要语音时 `SMART_CAMERA_SPEECH=0` 或调 `/api/speech/stop` |
 | 麦克风灵敏度低 | 电平偏低、大部分时间数字静音，识别依赖说话距离（10~30cm） | 换更好的 USB 麦克风；或调低 `MIN_DBFS` |
 | 指令按文本匹配 | 背景人声若完整说出「关闭摄像头」也会触发 | 加唤醒词/声纹；或提高电平门限 |

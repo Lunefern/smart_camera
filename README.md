@@ -182,6 +182,29 @@ SMART_CAMERA_YOLO_BACKEND=off python app.py   # 完全不跑识别
 `YOLOModel/best.onnx` 是 `best.pt` 的等价格权重（`imgsz=640`），类别名放在
 `YOLOModel/classes.json`。两份权重保持一致，切换后端时检测结果基本一致。
 
+### 输入尺寸与速度（树莓派实测）
+
+ONNX 模型的输入尺寸在导出时就固定了，运行时不能改；但可以从 `best.pt` 按不同
+尺寸导出多份权重，用 `SMART_CAMERA_YOLO_ONNX` 选择（`SMART_CAMERA_YOLO_IMGSZ`
+会自动探测为模型真实输入）：
+
+| 权重 | 输入 | 树莓派 4B 前向耗时 (cv2.dnn, 4 线程) | 实测检测速率 |
+| --- | --- | --- | --- |
+| `best.onnx` | 640 | ~2.0 s | ~0.6 fps |
+| `best_416.onnx`（自行导出） | 416 | ~0.8 s | ~1.2 fps |
+| `best_320.onnx` | 320 | **~0.4 s** | **~2.1 fps** |
+
+`deploy/smart-camera.service` 里已经给树莓派设了 320 模型（`best_320.onnx`）。
+想换回来改 service 里的环境变量即可。重新导出的方法：
+
+```python
+from ultralytics import YOLO
+YOLO("YOLOModel/best.pt").export(format="onnx", imgsz=320, opset=12, simplify=True)
+# 注意：导出会写成同名的 best.onnx，先复制一份改个名字再导
+```
+
+> `onnxruntime` 在树莓派上实测并不比 `cv2.dnn` 快（640 输入 2.5s vs 2.1s），所以不需要换后端。
+
 页面里会显示：
 
 - YOLO 当前状态
@@ -404,6 +427,7 @@ I2C 采样 1Hz，连续运行 0 次失败；sensor_log 正常落库
 | `SMART_CAMERA_PORT` | `5000` | Web 服务端口 |
 | `SMART_CAMERA_DEBUG` | `1` | 是否开启 Flask debug（`0` 关闭） |
 | `SMART_CAMERA_YOLO_BACKEND` | `auto` | `auto` / `torch` / `dnn` / `off`；ARM 设备自动选 `dnn` |
+| `SMART_CAMERA_YOLO_ONNX` | `YOLOModel/best.onnx` | DNN 后端使用的 ONNX 权重路径（如 `best_320.onnx`） |
 | `SMART_CAMERA_YOLO_IMGSZ` | `640` | 推理分辨率；DNN 后端会按 ONNX 固定输入自动纠正 |
 | `SMART_CAMERA_YOLO_INTERVAL` | `1` | 每 N 帧推理一次，低算力设备可设 `2~3` |
 | `SENSOR_PORT` | `333` | 传感器 UDP 监听端口 |

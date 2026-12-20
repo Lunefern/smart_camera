@@ -78,7 +78,10 @@ DEFAULT_RTSP_STREAM = "rtsp://localhost:8554/webcam"
 # YOLO 模型默认路径，优先使用仓库内置的 `best.pt` 权重。
 YOLO_MODEL_PATH = BASE_DIR / "YOLOModel" / "best.pt"
 # 同目录下的 ONNX 权重，供 OpenCV DNN 后端使用（树莓派推荐）。
-YOLO_ONNX_PATH = BASE_DIR / "YOLOModel" / "best.onnx"
+# 可通过 SMART_CAMERA_YOLO_ONNX 换成其它输入尺寸的导出（如树莓派上更快的 best_320.onnx）。
+YOLO_ONNX_PATH = Path(
+    os.getenv("SMART_CAMERA_YOLO_ONNX", str(BASE_DIR / "YOLOModel" / "best.onnx"))
+)
 
 # 推理后端：auto / torch / dnn / off
 # - auto：ARM 设备自动用 dnn（避免 arm 版 torch 触发 Illegal instruction）

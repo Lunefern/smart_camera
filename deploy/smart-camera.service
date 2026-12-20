@@ -17,6 +17,11 @@ ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do [ -e /dev/video0 ] && arecor
 # run.sh 会切换到 .venv 里的解释器（exec，systemd 能正确跟踪主进程）
 ExecStart=/home/admin/smart_camera/run.sh
 
+# 树莓派 4B：640 输入前向约 2 秒/帧，换用 320 输入的导出模型约快 5 倍
+# （best_320.onnx 由 best.pt 用 `m.export(format="onnx", imgsz=320)` 导出）
+Environment=SMART_CAMERA_YOLO_ONNX=/home/admin/smart_camera/YOLOModel/best_320.onnx
+Environment=SMART_CAMERA_YOLO_IMGSZ=320
+
 # 异常退出后自动拉起（间隔 5 秒）
 Restart=always
 RestartSec=5
