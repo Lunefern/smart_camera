@@ -387,6 +387,10 @@ socket.on("voice_command", (d) => {
 // ── 检测结果处理 ───────────────────────────────────────────
 // 这里既兼容原来的 YOLO 结果，也兼容当前的关键帧结果。
 socket.on("detection_result", (d) => {
+  // 先显示画面：即使这一帧没检测到目标，也要把带框画面推上去，
+  // 否则页面会一直停在“无信号”（之前 showFrame 放在 return 后面，检测为空时永远走不到）。
+  if (d.frame_b64) showFrame(d.frame_b64);
+
   const list = document.getElementById("detection-list");
   list.innerHTML = "";
   const metaHead = document.createElement("div");
@@ -406,12 +410,12 @@ socket.on("detection_result", (d) => {
     tag.innerHTML = `${det.label} <span class="conf">${(det.conf*100).toFixed(0)}%</span>`;
     list.appendChild(tag);
   });
-
-  // 如果后端同时带回了处理后的画面，就直接覆盖当前视频窗口。
-  if (d.frame_b64) showFrame(d.frame_b64);
 });
 
 socket.on("frame_update", (d) => {
+  // 关键帧处理也带画面（frame_b64），同样要显示，避免只有检测事件才刷新画面。
+  if (d.frame_b64) showFrame(d.frame_b64);
+
   const list = document.getElementById("detection-list");
   list.innerHTML = "";
 
