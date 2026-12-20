@@ -332,6 +332,11 @@ sudo systemctl restart smart-camera.service
 **匹配规则**：短语必须在句首/句尾或整句，多余字符总数 ≤ 2（允许两边各多 1 字）。
 所以「请打开摄像头吧」命中，「把摄像头打开一点角度吧」「我待会儿去关掉那个摄像头」不命中。
 
+**识别文本长度上限**：识别结果统一裁到「最多 5 个词、且不超过 10 个字符」（先到先算），
+裁剪发生在推送 / 存库 / 指令匹配之前。语音指令只有 4~5 个字，不受影响；
+长时间说话或噪声被硬解时也不会再吐出一大串文本。
+可用 `SMART_CAMERA_SPEECH_MAX_WORDS` / `SMART_CAMERA_SPEECH_MAX_CHARS` 调整。
+
 **加新指令**（两步）：
 
 1. `modules/voice_commands.py` 的 `COMMANDS` 里加一条（`id` / `description` / `phrases`）
