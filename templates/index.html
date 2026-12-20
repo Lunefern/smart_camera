@@ -384,12 +384,25 @@ socket.on("voice_command", (d) => {
   if (!d.ok) addAlert("语音指令执行失败: " + (d.error || d.description), "warn");
 });
 
+// ── 画面显示优先级：YOLO 带框图优先，原始帧只做兜底 ──────────
+// detection_result 是带框画面（树莓派上约 1 fps），frame_update 是原始帧（可能到 10 fps）。
+// 如果原始帧随时覆盖带框图，检测框就只闪一下。约定：
+//   - 收到带框图后 DETECT_HOLD_MS 内忽略原始帧
+//   - 原始帧最多 RAW_FRAME_MIN_INTERVAL_MS 一帧（YOLO 停止/关闭时才看得见）
+let lastDetectAt = 0;
+let lastRawFrameAt = 0;
+const DETECT_HOLD_MS = 3000;
+const RAW_FRAME_MIN_INTERVAL_MS = 250;
+
 // ── 检测结果处理 ───────────────────────────────────────────
 // 这里既兼容原来的 YOLO 结果，也兼容当前的关键帧结果。
 socket.on("detection_result", (d) => {
   // 先显示画面：即使这一帧没检测到目标，也要把带框画面推上去，
   // 否则页面会一直停在“无信号”（之前 showFrame 放在 return 后面，检测为空时永远走不到）。
-  if (d.frame_b64) showFrame(d.frame_b64);
+  if (d.frame_b64) {
+    lastDetectAt = performance.now();
+    showFrame(d.frame_b64);
+  }
 
   const list = document.getElementById("detection-list");
   list.innerHTML = "";
@@ -413,8 +426,15 @@ socket.on("detection_result", (d) => {
 });
 
 socket.on("frame_update", (d) => {
-  // 关键帧处理也带画面（frame_b64），同样要显示，避免只有检测事件才刷新画面。
-  if (d.frame_b64) showFrame(d.frame_b64);
+  // 原始帧兜底：只有最近 DETECT_HOLD_MS 内没有 YOLO 结果时才显示，并限速，
+  // 避免 10 fps 的原始帧把带检测框的画面盖掉（之前检测框“闪一下就过去”就是这个原因）。
+  const now = performance.now();
+  if (d.frame_b64
+      && now - lastDetectAt > DETECT_HOLD_MS
+      && now - lastRawFrameAt >= RAW_FRAME_MIN_INTERVAL_MS) {
+    lastRawFrameAt = now;
+    showFrame(d.frame_b64);
+  }
 
   const list = document.getElementById("detection-list");
   list.innerHTML = "";

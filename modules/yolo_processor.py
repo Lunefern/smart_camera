@@ -245,9 +245,10 @@ class YoloProcessor:
 
     def _probe_dnn_input(self):
         """探测 ONNX 的真实输入尺寸，必要时修正 imgsz。"""
-        candidates = [self.imgsz]
-        if self.imgsz != 640:
-            candidates.append(640)
+        candidates = []
+        for size in (self.imgsz, 640, 512, 416, 320, 256):
+            if size not in candidates:
+                candidates.append(size)
         last_error = None
         for size in candidates:
             try:
