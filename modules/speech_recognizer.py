@@ -123,6 +123,8 @@ class SpeechRecognizer:
         partial_interval: float = 0.5,
         min_dbfs: float = -50.0,
         text_callback=None,
+        max_words: int = 5,
+        max_chars: int = 10,
     ):
         self.socketio = socketio
         self.store = store
@@ -137,6 +139,10 @@ class SpeechRecognizer:
         # 电平门限：低于这个 dBFS 的片段不产出结果。
         # 麦克风灵敏度低时环境噪声会被强行解码成随机汉字，加门限可以避免刷屏。
         self.min_dbfs = float(min_dbfs)
+        # 识别文本长度上限：最多 max_words 个词，且不超过 max_chars 个字符（两者先到先算）。
+        # 语音指令只有 4~5 个字，截到前 5 词/10 字足够用，同时避免长串噪声文本刷屏。
+        self.max_words = int(max_words)
+        self.max_chars = int(max_chars)
 
         self._model = None
         self._thread: threading.Thread | None = None
@@ -292,7 +298,7 @@ class SpeechRecognizer:
                 rms = self._chunk_rms(data)
                 seg_rms_max = max(seg_rms_max, rms)
                 if recognizer.AcceptWaveform(data):
-                    text = json.loads(recognizer.Result()).get("text", "").strip()
+                    text = self._limit_text(json.loads(recognizer.Result()).get("text", ""))
                     heard_db = 20 * math.log10(seg_rms_max / 32768.0) if seg_rms_max > 0 else -99.0
                     seg_rms_max = 0.0
                     last_partial = ""
@@ -303,7 +309,9 @@ class SpeechRecognizer:
                         # 电平太低，基本可以确定是环境噪声被硬解出来的
                         print(f"[Speech] 忽略低电平结果 ({heard_db:.0f} dBFS < {self.min_dbfs:.0f}): {text}")
                 else:
-                    partial = json.loads(recognizer.PartialResult()).get("partial", "").strip()
+                    partial = self._limit_text(
+                        json.loads(recognizer.PartialResult()).get("partial", "")
+                    )
                     now = time.time()
                     heard_db = 20 * math.log10(seg_rms_max / 32768.0) if seg_rms_max > 0 else -99.0
                     if (
@@ -346,6 +354,37 @@ class SpeechRecognizer:
             except Exception:
                 pass
 
+    def _limit_text(self, text: str) -> str:
+        """把识别文本裁到「最多 N 个词、且不超过 M 个字符」。
+
+        vosk 的文本以空格分词，所以按词裁剪不会把一个词切成两半；
+        只有当第一个词本身就超过字符上限时才会按字符截断（保底不留空）。
+        裁剪发生在推出/存库/指令匹配之前，保证三处拿到的都是同一份短文本。
+        """
+        text = (text or "").strip()
+        if not text:
+            return ""
+
+        words = text.split()
+        if self.max_words > 0:
+            words = words[: self.max_words]
+        if self.max_chars <= 0:
+            return " ".join(words)
+
+        out: list[str] = []
+        length = 0
+        for word in words:
+            extra = len(word) + (1 if out else 0)  # 词间空格也算长度
+            if length + extra > self.max_chars:
+                break
+            out.append(word)
+            length += extra
+
+        if not out:
+            # 第一个词就超长：按字符截断它，至少保留一点内容
+            return words[0][: self.max_chars]
+        return " ".join(out)
+
     def _publish(self, text: str, final: bool, dbfs: float | None = None):
         payload = {
             "timestamp": datetime.now().isoformat(),
@@ -386,6 +425,8 @@ class SpeechRecognizer:
             "device": self._active_device,
             "sample_rate": self.sample_rate,
             "min_dbfs": self.min_dbfs,
+            "max_words": self.max_words,
+            "max_chars": self.max_chars,
             "last_level_dbfs": round(self._last_level_db, 1) if self._last_level_db is not None else None,
             "available_devices": list_capture_devices(),
             "running": self._running,

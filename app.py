@@ -112,6 +112,10 @@ SPEECH_DEVICE = os.getenv("SMART_CAMERA_SPEECH_DEVICE") or None
 # 麦克风灵敏度低时，环境噪声会被强行解码成随机汉字，加门限可以避免刷屏。
 # 觉得漏掉小声说话就调低（如 -60），觉得噪声误识别太多就调高（如 -40）。
 SPEECH_MIN_DBFS = float(os.getenv("SMART_CAMERA_SPEECH_MIN_DBFS", "-50"))
+# 识别文本长度上限：最多 5 个词、且不超过 10 个字符（先到先算）。
+# 语音指令只有 4~5 个字，截到 5 词/10 字足够；同时防止长串噪声文本刷屏。
+SPEECH_MAX_WORDS = int(os.getenv("SMART_CAMERA_SPEECH_MAX_WORDS", "5"))
+SPEECH_MAX_CHARS = int(os.getenv("SMART_CAMERA_SPEECH_MAX_CHARS", "10"))
 
 # ── 传感器数据源 ─────────────────────────────────────────────
 # auto: 本地 I2C 传感器（AHT30 + TOF050C）都在线就用 I2C，否则退回 UDP
@@ -266,6 +270,8 @@ speech = SpeechRecognizer(
     device=SPEECH_DEVICE,
     enabled=SPEECH_ENABLED,
     min_dbfs=SPEECH_MIN_DBFS,
+    max_words=SPEECH_MAX_WORDS,
+    max_chars=SPEECH_MAX_CHARS,
     # 每句话的最终文本都交给指令路由，命中「打开/关闭 摄像头」就执行
     text_callback=voice_router.handle,
 )

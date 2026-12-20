@@ -416,6 +416,8 @@ I2C 采样 1Hz，连续运行 0 次失败；sensor_log 正常落库
 | `SMART_CAMERA_SPEECH_MODEL` | `vosk-model-small-cn-0.22` | vosk 模型目录 |
 | `SMART_CAMERA_SPEECH_DEVICE` | 自动 | ALSA 录音设备，如 `plughw:4,0`；留空自动选外接麦克风 |
 | `SMART_CAMERA_SPEECH_MIN_DBFS` | `-50` | 电平门限，低于此值不产出识别结果（防环境噪声被解成乱码） |
+| `SMART_CAMERA_SPEECH_MAX_WORDS` | `5` | 识别文本最多保留几个词 |
+| `SMART_CAMERA_SPEECH_MAX_CHARS` | `10` | 识别文本最多保留几个字符（含词间空格） |
 
 ## 语音识别（vosk，离线）
 
@@ -474,6 +476,25 @@ curl -s http://127.0.0.1:5000/api/speech/status  # 看程序选中的设备
 ```
 [Speech] 忽略低电平结果 (-61 dBFS < -50): 而是
 ```
+
+### 识别文本长度上限
+
+vosk 会一直把一句话累积到停顿才结束，长时间有人说话时会吐出一大串文本（噪声被
+强行解码时更是如此）。现在识别文本统一裁剪到**最多 5 个词、且不超过 10 个字符**，
+先到先算：
+
+- 按空格分词裁剪，不会把一个词切成两半（只有第一个词本身超长时才按字符截断）
+- 裁剪发生在推送 / 存库 / 语音指令匹配**之前**，三处拿到的是同一份短文本
+- 语音指令只有 4~5 个字（`打开 摄像头` 才 2 个词 5 个字），不受影响
+
+可调环境变量：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `SMART_CAMERA_SPEECH_MAX_WORDS` | `5` | 最多保留几个词（空格分隔） |
+| `SMART_CAMERA_SPEECH_MAX_CHARS` | `10` | 最多保留几个字符（含词间空格） |
+
+`/api/speech/status` 和 `speech_status` 事件里也会带上当前生效的 `max_words` / `max_chars`。
 
 ### 资源占用（树莓派 4B）
 
