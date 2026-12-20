@@ -490,6 +490,16 @@ curl -X POST http://127.0.0.1:5000/api/voice/command \
   - 恢复手段：事后验证 `hostapd` 本身在 `uap0` 上可以正常 `AP-ENABLED`，
     且 `wlan0` 同时连着上级 WiFi —— **AP+STA 并发的驱动能力是有的，问题在脚本**
 
+### 8.14 页面一直「暂无信号」，但后端摄像头和 YOLO 都在跑
+
+- **现象**：手机连热点后页面能开、YOLO 显示运行中、语音也正常，视频窗口一直停在「暂无信号」
+- **根因**：`templates/index.html` 的 `detection_result` 处理里，
+  `if (!d.detections.length) { ...; return; }` 在 `showFrame(d.frame_b64)` **之前**。
+  画面里没有目标（`detections` 为空）时直接 return，带 `frame_b64` 的画面永远不走 showFrame。
+  后端其实一直在推：实测 8 秒内 6 条带 `frame_b64` 的事件，`with_det=0`（当前无目标）
+- **做法**：把 `showFrame(d.frame_b64)` 提到最前面（先显示画面再渲染检测列表）；
+  `frame_update` 也显示它带的 `frame_b64`。修的是前端显示顺序，不是摄像头或 YOLO
+
 ---
 
 ## 9. 已知限制与风险
