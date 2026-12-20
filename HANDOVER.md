@@ -33,6 +33,7 @@
 | 离线语音识别 | ✅ | vosk small 中文模型，16kHz 单声道，实时率约 1.0x |
 | 语音指令 | ✅ | **打开摄像头 / 关闭摄像头**（详见第 7 节） |
 | 开机自启 | ✅ | systemd 服务，重启后约 9 秒拉起（详见第 4 节） |
+| WiFi 热点（演示用） | ✅ | AP+STA 并发：`uap0` 广播 `SmartCamera`（10.10.0.1），`wlan0` 照常联网；开机自启 |
 | 环境自检 | ✅ | `diagnose_env.py` 用子进程隔离定位原生库崩溃 |
 
 ### 1.2 明确没做的
@@ -240,6 +241,44 @@ curl -X POST http://127.0.0.1:5000/api/sensor/source \
   （完整命令见 [CONTRIBUTING.md](CONTRIBUTING.md) 第 4 节）
 - 语音模型同理：PC 下载（Pi 直连只有 14 KB/s）→ SFTP → 解压
 
+### 4.6 WiFi 热点（演示用，开机自启）
+
+演示时手机/笔记本直接连树莓派自己的 WiFi 就能看后台，不依赖现场有没有路由器。
+
+| 项目 | 值 |
+| --- | --- |
+| 服务 | `smartcamera-hotspot.service`（enabled，开机自启） |
+| SSID / 密码 | `SmartCamera` / `12345678`（WPA2，可在 `/etc/default/smartcamera-hotspot` 改） |
+| 热点网关 | `10.10.0.1/24`，DHCP `10.10.0.10~100` |
+| 后台地址 | `http://10.10.0.1:5000`（也支持 `http://smartcamera.local:5000`） |
+| 工作方式 | **AP+STA 并发**：`uap0` 做 AP，`wlan0` 照常连接上级 WiFi |
+| 频道 | 跟随 `wlan0` 当前信道（单射频不能跨信道）；读不到时默认信道 6 |
+| 文件 | 脚本 `/usr/local/sbin/smartcamera-hotspot`；配置 `/etc/smartcamera-hotspot/`；日志 `/var/log/smartcamera-hotspot.log` |
+| 仓库 | `deploy/install-wifi-hotspot.sh`、`deploy/wifi-hotspot/` |
+
+安装：`sudo ./deploy/install-wifi-hotspot.sh`。
+
+常用命令：
+
+```bash
+systemctl status smartcamera-hotspot.service
+sudo systemctl restart smartcamera-hotspot.service   # 改 SSID/密码/信道后
+/usr/local/sbin/smartcamera-hotspot status           # AP / 地址 / 进程 / 上级连接
+iw dev uap0 info                                     # 应看到 ssid SmartCamera、type AP
+```
+
+实测（2026-12-20）：重启后 41 秒 SSH 恢复；`uap0`（SmartCamera，信道 6）、
+`wlan0`（WK，192.168.137.77）同时在线，`hostapd` + `dnsmasq` 正常，
+`http://10.10.0.1:5000/` 返回 200；NAT 规则（`smartcam_hotspot` 表）已加载。
+
+**注意事项**：
+
+- 这台系统只装了 `dnsmasq-base`，**没有 `/etc/dnsmasq.d/`**，配置必须放在自建目录
+  `/etc/smartcamera-hotspot/`（第一次就是写 `/etc/dnsmasq.d/` 失败导致热点服务循环重启）
+- 不要把热点单元设为无限重试：`StartLimitIntervalSec=0` + `Restart=on-failure`
+  在配置失败时会每 5 秒重建一次 `uap0`，连带把 `wlan0` 的 STA 连接拖断（SSH 失联）。
+  现在限制为 5 分钟内最多 5 次。
+
 ---
 
 ## 5. 日常运维
@@ -435,6 +474,21 @@ curl -X POST http://127.0.0.1:5000/api/voice/command \
   都会 NAK，属于**可重试的瞬时错误**，但原实现一次失败就把线程打死
 - **做法**：单次读操作重试 3 次（TOF 2 次）；采样循环按「连续失败计数」处理，
   连续 10 轮才停；启动校验失败也不致命，只打警告继续采样
+
+### 8.13 装 WiFi 热点把 SSH 弄断了：`/etc/dnsmasq.d/` 不存在 + 无限重启循环
+
+- **现象**：热点单元 `systemctl restart` 报 `Job ... failed`，状态在 `activating`/重启循环；
+  接着 SSH（`192.168.137.77`）就失联了，ARP 里也没了
+- **根因**（两个叠加）：
+  1. 系统只装了 `dnsmasq-base`，**没有 `/etc/dnsmasq.d/` 目录**，
+     脚本 `cat > /etc/dnsmasq.d/smartcamera-hotspot.conf` 失败 → dnsmasq 启动失败 → 单元失败
+  2. 单元配了 `StartLimitIntervalSec=0` + `Restart=on-failure`，于是每 5 秒重建一次
+     `uap0`（创建 → 删除 uap0 → 重启），把 `wlan0` 的 STA 连接一起拖断
+- **做法**：
+  - 配置统一挪到自建目录 `/etc/smartcamera-hotspot/`（脚本里 `mkdir -p`，写完检查非空）
+  - 单元加 `StartLimitIntervalSec=300` / `StartLimitBurst=5`，失败不再无限重试
+  - 恢复手段：事后验证 `hostapd` 本身在 `uap0` 上可以正常 `AP-ENABLED`，
+    且 `wlan0` 同时连着上级 WiFi —— **AP+STA 并发的驱动能力是有的，问题在脚本**
 
 ---
 

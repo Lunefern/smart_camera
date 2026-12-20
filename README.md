@@ -44,7 +44,11 @@ smart_camera/
 │  └─ download_vosk_model.sh  # 下载 vosk 中文模型（模型不进仓库）
 ├─ deploy/
 │  ├─ smart-camera.service    # systemd 开机自启服务
-│  └─ enable-i2c-sensors.sh   # 打开 i2c_arm + i2c-gpio（板载传感器用）
+│  ├─ enable-i2c-sensors.sh   # 打开 i2c_arm + i2c-gpio（板载传感器用）
+│  ├─ install-wifi-hotspot.sh # 安装演示用 WiFi 热点（开机自启）
+│  └─ wifi-hotspot/
+│     ├─ hotspot.sh           # 热点 up/down/status 脚本
+│     └─ smartcamera-hotspot.service
 ├─ templates/
 │  └─ index.html
 ├─ YOLOModel/
@@ -613,6 +617,67 @@ journalctl -u smart-camera.service -b -f     # 实时看日志（-b 只看本次
 - 需要手动调试时先 `sudo systemctl stop smart-camera.service`，调完再 `start`
 - 实测（树莓派 4B）：重启后 **9 秒**服务起来，首页 200、摄像头/YOLO/语音/传感器
   全部正常，`NRestarts=0`、日志无 Traceback
+
+## WiFi 热点（演示用，开机自启）
+
+树莓派自己广播一个 WiFi，手机/笔记本连上就能打开后台页面。
+采用 **AP+STA 并发**：`wlan0` 继续连接上级 WiFi（上网 / SSH 不受影响），
+另建虚拟接口 `uap0` 做热点。
+
+| 项目 | 值（默认，可在 `/etc/default/smartcamera-hotspot` 里改） |
+| --- | --- |
+| SSID | `SmartCamera` |
+| 密码 | `12345678`（WPA2） |
+| 热点网关 | `10.10.0.1` |
+| DHCP 范围 | `10.10.0.10 ~ 10.10.0.100` |
+| 后台地址 | `http://10.10.0.1:5000` |
+| 主机名地址 | `http://smartcamera.local:5000`（dnsmasq 做了本地解析） |
+
+### 安装
+
+```bash
+sudo ./deploy/install-wifi-hotspot.sh
+```
+
+脚本会：装 `hostapd` → 把 `deploy/wifi-hotspot/hotspot.sh` 装到
+`/usr/local/sbin/smartcamera-hotspot` → 写 `/etc/default/smartcamera-hotspot`
+→ 让 NetworkManager 不管理 `uap0` → 启用并启动 `smartcamera-hotspot.service`。
+
+### 常用命令
+
+```bash
+systemctl status smartcamera-hotspot.service        # 热点服务状态
+sudo systemctl restart smartcamera-hotspot.service  # 改完 SSID/密码/信道后重启
+sudo systemctl stop smartcamera-hotspot.service     # 关热点（wlan0 的联网不受影响）
+sudo systemctl disable smartcamera-hotspot.service  # 取消开机自启
+/usr/local/sbin/smartcamera-hotspot status          # AP 接口 / 地址 / 进程 / 上级连接
+```
+
+### 工作原理
+
+- 开机时 `smartcamera-hotspot.service` 启动 → 等 `wlan0` 拿到信道（最多 20 秒）
+- 热点信道必须和 `wlan0` 当前信道一致（单射频不能跨信道）：脚本会动态读取，
+  读不到时默认信道 6
+- 用 `hostapd` 在 `uap0` 上起 AP（WPA2-PSK），用 `dnsmasq` 提供 DHCP + DNS
+  （并把 `smartcamera.local` 解析到 `10.10.0.1`）
+- nftables 做转发和 NAT，客户端也能顺带上网
+- 配置由脚本生成在 `/etc/smartcamera-hotspot/`（每次 `up` 覆盖）
+
+### 排查
+
+```bash
+iw dev uap0 info                 # AP 是否在广播（应看到 ssid SmartCamera、type AP）
+cat /etc/smartcamera-hotspot/hostapd.conf
+sudo tail /var/log/smartcamera-hotspot.log
+pgrep -af 'hostapd|dnsmasq'
+```
+
+> ⚠️ 这台系统只装了 `dnsmasq-base`，**没有 `/etc/dnsmasq.d/` 目录**。
+> 生成配置时统一放在自建的 `/etc/smartcamera-hotspot/` 下，不要写回 `/etc/dnsmasq.d`。
+>
+> ⚠️ 不要给热点单元设成无限重启（`StartLimitIntervalSec=0` + `Restart=on-failure`）：
+> 配置写失败时它会每 5 秒重启一次，把 `uap0` 反复建/删，最终连 `wlan0` 的 STA 连接一起拖断，
+> SSH 就失联了。现在限制为 5 分钟内最多 5 次。
 
 ## 后端接口
 
