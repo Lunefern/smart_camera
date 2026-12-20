@@ -1,0 +1,21 @@
+[Unit]
+Description=SmartCamera WiFi hotspot (uap0, AP+STA concurrent)
+Documentation=file:///home/admin/smart_camera/README.md
+# 等 NetworkManager 起来，再建 uap0（AP+STA 并发，不改动 wlan0 的现有连接）
+After=NetworkManager.service network.target
+Wants=NetworkManager.service
+# 失败时间隔重试，但 5 分钟内最多 5 次，避免无限重启把 wlan0 拖死
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/smartcamera-hotspot up
+ExecStop=/usr/local/sbin/smartcamera-hotspot down
+TimeoutStartSec=90
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
